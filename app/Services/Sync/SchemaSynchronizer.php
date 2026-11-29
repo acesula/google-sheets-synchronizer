@@ -47,7 +47,8 @@ class SchemaSynchronizer
 
             $added = $columns->pluck('target_column')->all();
         } else {
-            $missing = $columns->reject(fn(ColumnMapping $column) => Schema::hasColumn($table, $column->target_column));
+            $existing = Schema::getColumnListing($table);
+            $missing = $columns->reject(fn(ColumnMapping $column) => in_array($column->target_column, $existing, true));
 
             if ($missing->isNotEmpty()) {
                 Schema::table($table, function (Blueprint $blueprint) use ($missing) {

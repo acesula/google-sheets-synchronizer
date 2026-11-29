@@ -34,22 +34,26 @@ readonly class SpreadsheetImporter
     }
 
     /**
-     * Import all active tabs and mappings of a spreadsheet and log the result as a sync run.
-     * Errors are caught and stored on the run, so one broken spreadsheet doesn't stop the others.
+     * Import a spreadsheet and log the result as a sync run.
      *
      * @param Spreadsheet $spreadsheet
+     * @param SyncRun|null $run
      * @return SyncRun
      */
-    public function import(Spreadsheet $spreadsheet): SyncRun
+    public function import(Spreadsheet $spreadsheet, ?SyncRun $run = null): SyncRun
     {
-        $run = $spreadsheet->syncRuns()->create([
+        $attributes = [
             'status' => SyncStatus::RUNNING,
             'started_at' => now(),
-        ]);
+        ];
+
+        $run?->update($attributes);
+        $run ??= $spreadsheet->syncRuns()->create($attributes);
 
         $rowsRead = 0;
         $rowsWritten = 0;
         $columnsAdded = [];
+        $warnings = [];
 
         try {
             $tabs = $spreadsheet->tabs()
@@ -69,8 +73,17 @@ readonly class SpreadsheetImporter
                         $columnsAdded[] = "{$mapping->tableName()}.{$column}";
                     }
 
-                    $records = $this->buildRecords($mapping, $header, $data, $spreadsheet, $tab);
-                    $rowsWritten += $this->write($mapping, $records, $spreadsheet, $tab);
+                    $positions = $this->columnPositions($mapping, $header, $tab);
+
+                    foreach ($mapping->columnMappings as $column) {
+                        if (!isset($positions[$column->target_column])) {
+                            $result = $mapping->sync_mode === SyncMode::UPSERT ? 'existing values were kept' : 'imported as empty';
+                            $warnings[] = "Column [{$column->source_column}] not found in tab [{$tab->tab_name}], {$mapping->tableName()}.{$column->target_column}: {$result}.";
+                        }
+                    }
+
+                    $records = $this->buildRecords($mapping, $positions, $data, $spreadsheet, $tab);
+                    $rowsWritten += $this->write($mapping, $records, array_keys($positions), $spreadsheet, $tab);
                 }
             }
 
@@ -79,6 +92,7 @@ readonly class SpreadsheetImporter
                 'rows_read' => $rowsRead,
                 'rows_written' => $rowsWritten,
                 'columns_added' => $columnsAdded ?: null,
+                'warnings' => $warnings ?: null,
                 'finished_at' => now(),
             ]);
 
@@ -89,6 +103,7 @@ readonly class SpreadsheetImporter
                 'rows_read' => $rowsRead,
                 'rows_written' => $rowsWritten,
                 'columns_added' => $columnsAdded ?: null,
+                'warnings' => $warnings ?: null,
                 'error' => $this->errorMessage($e),
                 'finished_at' => now(),
             ]);
@@ -100,7 +115,7 @@ readonly class SpreadsheetImporter
     }
 
     /**
-     * Map normalized header names to their column position, so column order in the sheet doesn't matter.
+     * Map header names to their column position.
      *
      * @param array $headerRow
      * @return array<string, int>
@@ -117,32 +132,51 @@ readonly class SpreadsheetImporter
     }
 
     /**
-     * Turn sheet rows into DB records for one table mapping.
-     * Skips empty rows, rows missing a required value and (for upsert) rows missing a unique key.
+     * Get the sheet position of each mapped column found in the sheet.
      *
      * @param TableMapping $mapping
      * @param array<string, int> $header
+     * @param SheetTab $tab
+     * @return array<string, int>
+     */
+    private function columnPositions(TableMapping $mapping, array $header, SheetTab $tab): array
+    {
+        $positions = [];
+
+        foreach ($mapping->columnMappings as $column) {
+            $position = $header[$this->normalize($column->source_column)] ?? null;
+
+            if ($position !== null) {
+                $positions[$column->target_column] = $position;
+
+                continue;
+            }
+
+            if ($mapping->sync_mode === SyncMode::UPSERT && in_array($column->target_column, $mapping->unique_keys, true)) {
+                throw new RuntimeException("Key column [{$column->source_column}] not found in tab [{$tab->tab_name}].");
+            }
+
+            if (!$column->is_nullable) {
+                throw new RuntimeException("Required column [{$column->source_column}] not found in tab [{$tab->tab_name}].");
+            }
+        }
+
+        return $positions;
+    }
+
+    /**
+     * Build the DB records for a table mapping.
+     *
+     * @param TableMapping $mapping
+     * @param array<string, int> $positions
      * @param array $data
      * @param Spreadsheet $spreadsheet
      * @param SheetTab $tab
      * @return list<array<string, mixed>>
      */
-    private function buildRecords(TableMapping $mapping, array $header, array $data, Spreadsheet $spreadsheet, SheetTab $tab): array
+    private function buildRecords(TableMapping $mapping, array $positions, array $data, Spreadsheet $spreadsheet, SheetTab $tab): array
     {
-        $positions = [];
-
-        foreach ($mapping->columnMappings as $column) {
-            $positions[$column->target_column] = $header[$this->normalize($column->source_column)] ?? null;
-
-            if ($positions[$column->target_column] === null) {
-                if ($mapping->sync_mode === SyncMode::UPSERT && in_array($column->target_column, $mapping->unique_keys, true)) {
-                    throw new RuntimeException("Key column [{$column->source_column}] not found in tab [{$tab->tab_name}].");
-                }
-
-                Log::warning("Column [{$column->source_column}] not found in tab [{$tab->tab_name}] of [{$spreadsheet->name}], importing it as empty.");
-            }
-        }
-
+        $columns = $mapping->columnMappings->filter(fn($column) => isset($positions[$column->target_column]));
         $syncedAt = now();
         $records = [];
 
@@ -157,9 +191,8 @@ readonly class SpreadsheetImporter
                 'synced_at' => $syncedAt,
             ];
 
-            foreach ($mapping->columnMappings as $column) {
-                $position = $positions[$column->target_column];
-                $value = $this->cast($position === null ? null : ($row[$position] ?? null), $column->data_type);
+            foreach ($columns as $column) {
+                $value = $this->cast($row[$positions[$column->target_column]] ?? null, $column->data_type);
 
                 if ($value === null && !$column->is_nullable) {
                     continue 2;
@@ -179,21 +212,21 @@ readonly class SpreadsheetImporter
     }
 
     /**
-     * Write records to the target table according to the mapping's sync mode.
-     * Runs in its own transaction, after the schema sync (MySQL commits DDL immediately).
+     * Write the records to the target table.
      *
      * @param TableMapping $mapping
      * @param list<array<string, mixed>> $records
+     * @param list<string> $columns
      * @param Spreadsheet $spreadsheet
      * @param SheetTab $tab
      * @return int
      * @throws Throwable
      */
-    private function write(TableMapping $mapping, array $records, Spreadsheet $spreadsheet, SheetTab $tab): int
+    private function write(TableMapping $mapping, array $records, array $columns, Spreadsheet $spreadsheet, SheetTab $tab): int
     {
         $table = $mapping->tableName();
 
-        DB::transaction(function () use ($mapping, $records, $spreadsheet, $tab, $table) {
+        DB::transaction(function () use ($mapping, $records, $columns, $spreadsheet, $tab, $table) {
             if ($mapping->sync_mode === SyncMode::REPLACE) {
                 DB::table($table)
                     ->where('source_spreadsheet_id', $spreadsheet->id)
@@ -206,7 +239,7 @@ readonly class SpreadsheetImporter
                     DB::table($table)->upsert(
                         $chunk,
                         ['source_spreadsheet_id', 'source_tab', ...$mapping->unique_keys],
-                        [...$mapping->columnMappings->pluck('target_column')->all(), 'synced_at'],
+                        [...$columns, 'synced_at'],
                     );
                 } else {
                     DB::table($table)->insert($chunk);
@@ -218,7 +251,7 @@ readonly class SpreadsheetImporter
     }
 
     /**
-     * Cast a raw sheet value to the column's data type; returns null for empty or invalid values.
+     * Cast a sheet value to the column's data type.
      *
      * @param mixed $raw
      * @param DataType $type
@@ -242,7 +275,7 @@ readonly class SpreadsheetImporter
     }
 
     /**
-     * Parse a date from a Google serial number (days since 1899-12-30) or from a text cell.
+     * Parse a date from a Google serial number or a text cell.
      *
      * @param mixed $raw
      * @return CarbonImmutable|null
@@ -261,7 +294,7 @@ readonly class SpreadsheetImporter
     }
 
     /**
-     * Normalize a header name: trim, lowercase, spaces and dashes to underscores ("Product Name" -> "product_name").
+     * Normalize a header name to snake case.
      *
      * @param string $name
      * @return string
@@ -289,7 +322,7 @@ readonly class SpreadsheetImporter
     }
 
     /**
-     * Check if any unique key of a record is empty (MySQL treats NULLs as distinct, so upsert would duplicate it).
+     * Check if any unique key of a record is empty.
      *
      * @param array<string, mixed> $record
      * @param list<string> $keys
@@ -307,7 +340,7 @@ readonly class SpreadsheetImporter
     }
 
     /**
-     * Short, readable error message; Google API errors come as a JSON blob otherwise.
+     * Get a short error message.
      *
      * @param Throwable $e
      * @return string
