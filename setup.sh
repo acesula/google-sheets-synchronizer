@@ -12,7 +12,7 @@ REPO=https://github.com/acesula/google-sheets-synchronizer.git
 PHP=8.5
 DB_NAME=google_sheets_synchronizer
 DB_USER=sheets
-KEY_FILE=${1:-}
+KEY_FILE=${1:+$(realpath "$1")}
 
 [[ $EUID -eq 0 ]] || { echo "Run as root: sudo bash setup.sh"; exit 1; }
 
