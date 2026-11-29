@@ -35,4 +35,9 @@ return [
         ],
     ],
 
+    'google' => [
+        'service_account_json' => env('GOOGLE_SERVICE_ACCOUNT_JSON', 'storage/app/google/service-account.json'),
+        'sync_time' => env('SHEETS_SYNC_TIME', '03:00'),
+    ]
+
 ];
