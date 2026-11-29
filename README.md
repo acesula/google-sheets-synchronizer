@@ -1,119 +1,91 @@
 # Google Sheets Synchronizer
 
-A Laravel app that imports Google Sheets into MySQL every day, driven by configuration instead of code.
+Imports Google Sheets into MySQL once a day. What gets imported, and where it goes, is configured in the database through an admin UI, not in code.
 
-Several spreadsheets can look alike but differ: columns in another order, extra columns, other header names. Each import is described by a **mapping** (spreadsheet → tab → DB table → columns), and the importer:
+The sheets this was built for look similar but aren't identical: the columns can be in a different order, and some sheets have extra columns. So the importer finds columns by their header name instead of their position. Columns that aren't mapped are ignored, one tab can be imported into more than one table, and when you map a new column, the importer adds it to the table (`ALTER TABLE`) on the next sync.
 
-- matches sheet columns **by header name, not position**, so column order doesn't matter
-- ignores sheet columns that aren't mapped
-- can import **one tab into several tables**
-- **creates the target table, and adds missing columns (`ALTER TABLE`) by itself** when a new column mapping is added
-- runs **daily** through the Laravel scheduler, and on demand from the UI or the CLI
-- logs every run (rows read and written, columns added, errors), and one broken spreadsheet never stops the others
-
-An admin UI (Livewire + Flux) manages spreadsheets, tabs, mappings and columns, and shows the sync history.
-
-**Stack:** PHP 8.5, Laravel 13, Livewire 4 / Flux, MySQL 8.4, `google/apiclient` (Sheets API v4, service account).
-
----
+Built with PHP 8.5, Laravel 13, Livewire 4 with Flux, MySQL 8.4 and the official `google/apiclient` package (Sheets API v4).
 
 ## Contents
 
-1. [How it works](#how-it-works)
-2. [Google API credentials](#google-api-credentials)
-3. [Local setup](#local-setup)
-4. [Configuring an import](#configuring-an-import)
-5. [Running the sync](#running-the-sync)
-6. [Deploying on Ubuntu](#deploying-on-ubuntu)
-7. [Demo data](#demo-data)
-8. [Project structure](#project-structure)
-
----
+- [How it works](#how-it-works)
+- [Design decisions](#design-decisions)
+- [Google API credentials](#google-api-credentials)
+- [Local setup](#local-setup)
+- [Configuring an import](#configuring-an-import)
+- [Running the sync](#running-the-sync)
+- [Deploying on Ubuntu](#deploying-on-ubuntu)
+- [Demo data](#demo-data)
+- [Project structure](#project-structure)
 
 ## How it works
 
-```
-spreadsheets 1──< sheet_tabs 1──< table_mappings 1──< column_mappings
-     └──< sync_runs
-```
+The configuration lives in five tables:
 
-| Table | Holds |
-|---|---|
-| `spreadsheets` | Google spreadsheet ID, name, active flag, last sync time |
-| `sheet_tabs` | Which tabs to read, and the row the headers are in |
-| `table_mappings` | Target DB table, sync mode, unique keys. **One tab can have several** (one per target table) |
-| `column_mappings` | Sheet header → DB column, with data type (`string`, `text`, `integer`, `decimal`, `boolean`, `date`, `datetime`) |
-| `sync_runs` | One row per spreadsheet per sync: status, rows read/written, columns added, error |
+- `spreadsheets` - the Google spreadsheets to read (Google ID, name, active flag)
+- `sheet_tabs` - which tabs of each spreadsheet to import, and which row has the headers
+- `table_mappings` - which database table a tab goes into, the sync mode and the unique keys. A tab can have several mappings, one per target table.
+- `column_mappings` - which sheet column goes into which database column, and its type (`string`, `text`, `integer`, `decimal`, `boolean`, `date` or `datetime`)
+- `sync_runs` - a log entry for every sync of a spreadsheet: status, rows read and written, columns added, warnings and errors
 
-A sync of one spreadsheet does this:
+When a spreadsheet is synced, the importer:
 
-1. Reads each active tab **once** from the Sheets API, as raw values: real numbers, and dates as serial numbers, so locale formatting like `€24,99` or `01/11/2026` doesn't matter.
-2. Builds a `header → position` index. Headers are normalised, so `"Product Name"` matches `product_name`.
-3. For each active table mapping of the tab:
-   - **Schema sync:** create the table if it's missing, add any mapped column it doesn't have yet, and keep the upsert unique index in line with the mapping's keys. It only ever *adds*: columns are never dropped, renamed or retyped, so no data is lost.
-   - **Build rows:** cast each value to its data type. Skip empty rows, rows with an empty required value, and rows with an empty unique key.
-   - **Write** in chunks of 500, in a transaction, according to the sync mode:
+1. Reads each active tab from the Sheets API once. It asks for raw values, so numbers come back as numbers and dates as serial numbers. That way the sheet's locale formatting (like `24,99` or `01/11/2026`) doesn't matter.
+2. Builds an index from header name to column position. Header names are normalised, so `Product Name` and `product_name` match.
+3. For each active mapping of the tab, it:
+   - creates the target table if it doesn't exist yet, and adds any mapped column the table doesn't have. It never drops, renames or changes existing columns.
+   - converts each cell to the column's type. Empty rows are skipped, as are rows where a required value or a unique key is empty.
+   - writes the rows in chunks of 500, inside a transaction.
 
-| Mode | Behaviour |
-|---|---|
-| `upsert` | Insert new rows and update existing ones, recognised by the mapping's **unique keys** (e.g. `date` + `product_name`). Rows removed from the sheet stay in the table. |
-| `replace` | Delete this sheet's rows from the table, then insert all of them again. The table mirrors the sheet exactly. |
-| `append` | Always insert, duplicates included. |
+How rows are written depends on the mapping's sync mode:
 
-Imported tables are prefixed with **`sheet_`** (the mapping says `sales`, the table is `sheet_sales`), so a mapping can never touch the app's own tables. Every imported table also gets these columns:
+- `upsert` inserts new rows and updates existing ones. Existing rows are recognised by the mapping's unique keys, for example `date` + `product_name`. Rows deleted from the sheet stay in the table.
+- `replace` deletes the sheet's rows from the table and inserts them all again, so the table always matches the sheet.
+- `append` inserts every row on every sync, duplicates included.
 
-| Column | Meaning |
-|---|---|
-| `id` | Primary key |
-| `source_spreadsheet_id` | Which spreadsheet the row came from (several sheets can feed one table) |
-| `source_tab` | Which tab it came from |
-| `synced_at` | When the row was last written |
+Imported tables get a `sheet_` prefix: a mapping to `sales` writes into `sheet_sales`. Besides the mapped columns, every imported table has `id`, `source_spreadsheet_id`, `source_tab` and `synced_at`. The two `source_` columns record which sheet a row came from, since several spreadsheets can feed the same table.
 
-Table and column names are validated against `^[a-z][a-z0-9_]{0,49}$` before any DDL runs.
+## Design decisions
 
----
+- **Service account instead of OAuth.** The sync runs unattended at night, so there's no user who could log in. A service account only needs its key file and read access to the sheets.
+- **Matching by header, not position.** This is what makes the different column orders work. The mapping only ever says "the column called `price`".
+- **Config in the database.** The task allowed a config file or a table. Tables let the admin UI edit everything, and the importer can load it all with a few queries.
+- **Upsert by default.** The sync runs every day over the same rows, so plain inserts would create duplicates. Upsert updates rows it has already seen. It needs a real unique index, which the schema synchronizer creates from the mapping's keys.
+- **The schema is only ever extended.** Dropping or retyping columns automatically in a nightly job could lose data, so the synchronizer only creates tables and adds columns.
+- **The `sheet_` prefix** means a mapping can never write into the app's own tables like `users` or `jobs`. Table and column names are also checked (lowercase letters, numbers and underscores, max 50 characters) before they are used in SQL.
 
 ## Google API credentials
 
-The app reads sheets with a **service account**: a Google "robot" account with its own key file. No user login and no OAuth screen are needed, which suits a scheduled job.
+The app reads the sheets with a Google service account, which is an account with its own key file instead of a password.
 
-1. **Create a Google Cloud project.** Open <https://console.cloud.google.com/>, use the project picker at the top, choose **New project**, give it a name and create it.
-2. **Enable the Sheets API.** Go to **APIs & Services → Library**, search for **Google Sheets API**, and click **Enable**.
-3. **Create a service account.** Go to **IAM & Admin → Service Accounts → Create service account**. Give it a name (e.g. `sheets-reader`) and click **Done**. It doesn't need any project roles.
-4. **Create a key.** Open the service account, go to **Keys → Add key → Create new key**, choose **JSON**, and click **Create**. A `.json` file downloads. Keep it secret: anyone with this file can act as the account.
-5. **Put the key in the project** at:
-   ```
-   storage/app/google/service-account.json
-   ```
-   This folder is git-ignored. To keep the key somewhere else, set `GOOGLE_SERVICE_ACCOUNT_JSON` in `.env` (a path relative to the project root).
-6. **Share each spreadsheet with the service account.** Open the sheet, click **Share**, add the service account's email (the `client_email` field in the JSON, like `sheets-reader@your-project.iam.gserviceaccount.com`) as **Viewer**, and untick "Notify people". The app only asks for read-only access.
+1. Open the [Google Cloud console](https://console.cloud.google.com/) and create a new project.
+2. Go to APIs & Services > Library, search for "Google Sheets API" and enable it.
+3. Go to IAM & Admin > Service Accounts and create a service account, for example `sheets-reader`. It doesn't need any roles.
+4. Open the service account, go to Keys > Add key > Create new key and choose JSON. A `.json` file is downloaded. Keep it private, since anyone with this file can use the account.
+5. Save the file in the project as `storage/app/google/service-account.json`. That folder is ignored by git. If you want to keep it somewhere else, set `GOOGLE_SERVICE_ACCOUNT_JSON` in `.env` to its path, relative to the project root.
+6. Share every spreadsheet you want to import with the service account's email address, as Viewer. The address is the `client_email` field in the JSON file and looks like `sheets-reader@your-project.iam.gserviceaccount.com`.
 
-To check that it works:
+To check that a sheet can be read:
 
 ```bash
 php artisan sheets:test "https://docs.google.com/spreadsheets/d/<id>/edit"
 ```
 
-This prints the tab names and the first rows. A `403` error means the sheet isn't shared with the service account. A `404` means the ID is wrong.
-
-The "Add spreadsheet" dialog in the UI also shows the service account email, and checks access before it saves.
-
----
+It prints the tab names and the first few rows. Error 403 means the sheet isn't shared with the service account, and 404 means the ID is wrong. The "Add spreadsheet" dialog in the UI shows the service account's email and runs the same check before saving.
 
 ## Local setup
 
-Requirements: PHP 8.5 (with `pdo_mysql`), Composer, Node 22+, MySQL 8.4.
+You need PHP 8.5 with `pdo_mysql`, Composer, Node 22 or newer, and MySQL 8.4.
 
 ```bash
 git clone https://github.com/acesula/google-sheets-synchronizer.git
 cd google-sheets-synchronizer
-
 composer install
 cp .env.example .env
 php artisan key:generate
 ```
 
-Edit `.env` to use MySQL (the example file defaults to SQLite):
+`.env.example` uses SQLite, so change the database settings in `.env` to MySQL:
 
 ```dotenv
 DB_CONNECTION=mysql
@@ -127,45 +99,29 @@ GOOGLE_SERVICE_ACCOUNT_JSON=storage/app/google/service-account.json
 SHEETS_SYNC_TIME=03:00
 ```
 
-Create the database, put the Google key in place (see above), then:
+Create the database and add the Google key file (see above), then:
 
 ```bash
-php artisan migrate --seed   # config tables + demo mappings + admin user
+php artisan migrate --seed
 npm install && npm run build
-composer dev                 # starts the dev processes (app server, Vite, ...)
+composer dev
 ```
 
-Open the app (`http://localhost:8000`, or `http://google-sheets-synchronizer.test` with Laravel Herd) and log in:
+The seeder creates the demo mappings and an admin user. `composer dev` starts the app server, a queue worker and Vite. Open `http://localhost:8000` (or `http://google-sheets-synchronizer.test` with Laravel Herd) and log in with `admin@example.com` / `password`. Registration is turned off, so this is the only account. You can change its password under Settings > Security.
 
-| Email | Password |
-|---|---|
-| `admin@example.com` | `password` |
-
-Public registration is disabled, so the seeded user is the admin. Change the password under **Settings → Security**.
-
-Run the tests with:
-
-```bash
-php artisan test
-```
-
----
+Tests run with `php artisan test`.
 
 ## Configuring an import
 
-Everything is done in the UI under **Spreadsheets**:
+Everything is set up in the UI, starting from the Spreadsheets page:
 
-1. **Add spreadsheet.** Paste the sheet URL (or just its ID) and give it a name.
-2. **Add tab.** Pick the tab from the dropdown (read from Google) and set the header row (usually `1`).
-3. **Add mapping.** Choose the target table name (e.g. `sales`) and the sync mode. New mappings start **inactive**.
-4. **Add columns** in the mapping editor:
-   - pick the sheet column (the dropdown shows the sheet's real headers)
-   - enter the DB column name (it's suggested from the header)
-   - choose the data type
-   - choose whether empty values are allowed (if not, rows with an empty cell there are skipped)
-5. For `upsert`, tick the **unique keys**, then switch the mapping **Active** and save.
+1. Add the spreadsheet by pasting its URL or ID.
+2. Add the tab you want to import. The dropdown lists the tabs found in the sheet. The header row is usually 1.
+3. Add a mapping for the tab: the name of the target table and the sync mode. A new mapping starts inactive.
+4. In the mapping editor, add the columns. The sheet column dropdown lists the sheet's actual headers, and the database column name is filled in from the header, but you can change it. Pick a type for each column, and untick "Empty values allowed" for columns that must always have a value.
+5. For upsert, tick the unique keys. Then make the mapping active and save.
 
-The example from the task:
+The example from the task would look like this, with target table `sales` and unique keys `date` and `name`:
 
 | Sheet column | DB column | Type |
 |---|---|---|
@@ -174,121 +130,102 @@ The example from the task:
 | `price` | `product_price` | decimal |
 | `amount` | `amount` | integer |
 
-…with target table `sales` and unique keys `date` + `name`.
+Some things to know:
 
-**Rules that keep the data consistent:**
-
-- **All mappings into the same table must use the same unique keys.** They share one unique index, and the UI rejects different keys.
-- **Adding a column mapping adds the column on the next sync** (`ALTER TABLE ... ADD COLUMN`). The run's details show what was added.
-- **Removing a column mapping keeps the DB column and its data.** Changing a type doesn't retype an existing column.
-- **Renaming a mapping's target table creates a new table** on the next sync. The old one is kept.
-- **Deleting a spreadsheet, tab or mapping deletes its configuration only.** Imported data stays.
-
----
+- All mappings that write into the same table must use the same unique keys, because they share one unique index. The mapping editor won't save otherwise.
+- A new column mapping is added to the table on the next sync, and the sync run lists the added columns.
+- Removing a column mapping keeps the column and its data in the table. Changing a mapping's type doesn't change an existing column.
+- A new column in the sheet is ignored until it's mapped. The mapping editor lists the headers that aren't mapped yet.
+- If a mapped column is missing from the sheet (deleted or renamed), it's skipped and the sync run gets a warning. In upsert mode the values already in the table are kept, so deleting a column in the sheet by mistake doesn't wipe the data. In replace and append mode the column is left empty for that sheet's rows. If the missing column is a unique key or a required column, the sync fails, because the rows can't be written correctly without it.
+- Renaming a mapping's target table creates a new table on the next sync. The old table is kept.
+- Deleting a spreadsheet, tab or mapping only deletes the configuration. Imported data stays in the tables.
 
 ## Running the sync
 
-| How | What |
-|---|---|
-| **Daily schedule** | `sheets:sync` runs every day at `SHEETS_SYNC_TIME` (default `03:00`), defined in `routes/console.php`. It runs `withoutOverlapping()`, so a slow run never starts twice. |
-| **CLI** | `php artisan sheets:sync` syncs all active spreadsheets. `php artisan sheets:sync 2`, or `php artisan sheets:sync "<sheet URL>"`, syncs one, even if it's paused. Prints a result table and exits non-zero if anything failed. |
-| **UI** | **Sync all now** on the dashboard, or **Sync now** per spreadsheet. |
+There are three ways to start a sync:
 
-The schedule needs Laravel's scheduler to run every minute:
+- The scheduler runs `sheets:sync --queue` every day at `SHEETS_SYNC_TIME` (03:00 by default, set in `routes/console.php`). This queues one job per active spreadsheet.
+- The "Sync all now" button on the dashboard and "Sync now" on each spreadsheet also queue jobs. The run shows up as queued, then running, and the page refreshes every few seconds until it's finished.
+- `php artisan sheets:sync` runs the sync directly in the terminal and prints a summary. It exits with an error code if any spreadsheet failed. You can pass a spreadsheet's ID or URL to sync just that one, even if it's paused, and `--queue` to queue jobs instead.
 
-- **locally:** `php artisan schedule:work`
-- **on a server:** a cron entry, which `setup.sh` adds (see below)
+The jobs (`App\Jobs\SyncSpreadsheet`) use Laravel's database queue. A few details:
 
-`php artisan schedule:list` shows the next run.
+- A spreadsheet can't be queued twice. While a sync is queued or running, "Sync now" just says so. A sync that has been pending for more than 30 minutes is treated as stuck (for example after a worker crash) and no longer blocks new ones.
+- A job runs only once. The importer already saves errors on the sync run, so a retry would only repeat the same error. If the job itself fails, for example on a timeout, the run is marked as failed.
+- The job timeout is 80 seconds, which has to stay below the queue's `retry_after` (90 seconds, `DB_QUEUE_RETRY_AFTER`). Very large sheets would need both raised.
 
-Every run is listed under **Sync runs**: status, duration, rows read/written, columns added, and the error message if it failed. Failures are also written to `storage/logs/laravel.log`. The dashboard shows failed syncs from the last 24 hours.
+Two processes have to keep running for this:
 
-> **Note:** "Sync now" in the UI runs inside the web request. That's fine for sheets of this size. For very large sheets it would move to a queued job.
+- the scheduler: `php artisan schedule:work` locally, or a cron entry on a server
+- a queue worker: started by `composer dev`, or `php artisan queue:work`. On a server it runs as a systemd service.
 
----
+`setup.sh` sets up both on a server. Without a worker, the jobs stay in the `jobs` table and the runs stay queued.
+
+All runs are listed on the Sync runs page, with their status, duration, row counts, added columns, warnings and errors. Errors are also logged to `storage/logs/laravel.log`, and the dashboard shows how many syncs failed in the last 24 hours.
 
 ## Deploying on Ubuntu
 
-`setup.sh` installs and configures everything on a fresh **Ubuntu 24.04** server in one go:
+`setup.sh` sets up the app on a fresh Ubuntu 24.04 server:
 
 ```bash
 curl -O https://raw.githubusercontent.com/acesula/google-sheets-synchronizer/main/setup.sh
 sudo bash setup.sh /path/to/service-account.json
 ```
 
-The key file argument is optional. Without it, copy the key to `/var/www/google-sheets-synchronizer/storage/app/google/service-account.json` afterwards. At the end the script prints the app URL and the login.
+The key file is optional. You can also copy it to `/var/www/google-sheets-synchronizer/storage/app/google/service-account.json` later. When it's done, the script prints the URL and the login. You can run it again to update: it pulls the latest code and rebuilds, and keeps the existing `.env` and database password.
 
-**Running it again is safe.** It pulls the latest code and rebuilds, keeping the existing `.env` and database password.
+The script does the same steps as the local setup, plus the parts that Herd and `composer dev` take care of locally: the web server, file permissions, the queue worker and the scheduler. In order, it:
 
-### What the script does
+1. Installs PHP 8.5 (from the `ondrej/php` PPA, because Ubuntu's own PHP is older), Node 22, MySQL, Nginx and Composer.
+2. Clones the repository into `/var/www/google-sheets-synchronizer`, or pulls if it's already there.
+3. Creates `.env` from `.env.example`, set to production and MySQL, with a random database password.
+4. Creates the database and a database user.
+5. Copies the Google key file into place, if you passed one.
+6. Installs the Composer and npm packages, generates the app key and builds the frontend.
+7. Runs the migrations and the seeder, and caches the config and routes.
+8. Gives the `www-data` user (which PHP runs as) write access to `storage/` and `bootstrap/cache/`.
+9. Configures Nginx to serve `public/` on port 80 through PHP-FPM.
+10. Creates a systemd service, `google-sheets-synchronizer-queue`, that keeps a queue worker running and restarts it if it crashes. `systemctl status google-sheets-synchronizer-queue` shows whether it's running.
+11. Adds a cron entry that runs `php artisan schedule:run` every minute, which is how Laravel's scheduler gets triggered.
 
-It automates the same steps as the [local setup](#local-setup), plus the three things a server needs that a local tool like Herd normally handles: a web server config, file permissions for the web user, and a cron job for the daily sync.
+A few notes:
 
-1. **Installs the software** with `apt`:
-   - PHP 8.5 and its extensions, from the `ondrej/php` package source, because Ubuntu's own PHP is older
-   - Node 22, from NodeSource
-   - MySQL, Nginx (the web server) and Composer
-2. **Gets the code** into `/var/www/google-sheets-synchronizer`: `git clone` the first time, `git pull` after that.
-3. **Creates `.env`** from `.env.example`. It switches it to production and MySQL, and generates a **random database password**.
-4. **Creates the database and its user** in MySQL. It uses `IF NOT EXISTS`, so it's safe to repeat.
-5. **Installs the Google key** into `storage/app/google/`, if one was passed.
-6. **Builds the app:**
-   - `composer install --no-dev`
-   - `php artisan key:generate` (first run only)
-   - `npm ci && npm run build`
-7. **Migrates and seeds** the database, then caches config and routes (`php artisan optimize`).
-8. **Sets permissions.** On a server, PHP runs as the user `www-data`, which must be able to write logs and cache into `storage/` and `bootstrap/cache/`.
-9. **Configures Nginx** to serve the `public/` folder on port 80 and send requests to Laravel's `index.php` through PHP-FPM. It tests the config before reloading.
-10. **Adds a cron job.** Every minute it runs `php artisan schedule:run`, and Laravel then starts `sheets:sync` at the configured daily time.
-
-**Notes:**
-- **MySQL version:** Ubuntu 24.04's own MySQL package is **8.0**. The app works the same on 8.0 and 8.4.
-- **The repository must be public** for `git clone` to work without credentials.
-- **No HTTPS:** the site is served over plain HTTP on the server's IP. For a domain with HTTPS, add a `server_name` and run `certbot --nginx`.
-- **Change the seeded admin password** after the first login.
-
----
+- Ubuntu 24.04 comes with MySQL 8.0 rather than 8.4, which works the same for this app.
+- The repository has to be public, otherwise `git clone` asks for credentials.
+- The site runs on plain HTTP on the server's IP. For a domain with HTTPS, add a `server_name` to the Nginx config and run `certbot --nginx`.
+- Change the admin password after the first login.
 
 ## Demo data
 
-`php artisan db:seed` adds three demo spreadsheets, **"Sales – Store A/B/C"**, each with a `Sales` tab whose columns are in a different order:
+The seeder adds three demo spreadsheets, "Sales – Store A", "Sales – Store B" and "Sales – Store C". Each has a `Sales` tab with the columns in a different order:
 
-| Store | Columns | Shows |
-|---|---|---|
-| A | date, product_name, price, amount | Also mapped to a second table `products` (**one tab → two tables**) |
-| B | product_name, amount, date, price, **category** | `category` is mapped, so the column is **added to `sheet_sales` automatically** on the first sync |
-| C | price, date, product_name, amount, **discount** | `discount` is **not** mapped (extra columns are ignored) |
+- Store A has `date, product_name, price, amount`. Its tab is also mapped to a second table, `products`, to show one tab feeding two tables.
+- Store B has `product_name, amount, date, price, category`. `category` is mapped, so the first sync adds that column to `sheet_sales`.
+- Store C has `price, date, product_name, amount, discount`. `discount` isn't mapped, so it's ignored.
 
-**To see the automatic `ALTER TABLE`:**
-1. Open **Spreadsheets → Sales – Store C → sheet_sales**.
-2. Add the column `discount` (decimal) and save.
-3. Click **Sync now**.
+To see a column being added: open Store C's `sheet_sales` mapping, add `discount` as a decimal column, save and click "Sync now". The sync run then shows `Columns added: sheet_sales.discount`.
 
-The run shows `Columns added: sheet_sales.discount`, and the dashboard shows the table.
+The sheets:
 
-Sheets:
 - [Sales – Store A](https://docs.google.com/spreadsheets/d/1GoQGIe6EXlmZtrJBeLCcBfeyETVmbyd73HR50RjMt6M)
 - [Sales – Store B](https://docs.google.com/spreadsheets/d/1YqlHApnQiGgK_GDNsEFlvSOsI6sl4Q1AYTzaErJX_vU)
 - [Sales – Store C](https://docs.google.com/spreadsheets/d/1IwWxwfId4GYn7_6D-6iFNy5yzxtnKysl0xabf24hKXU)
 
-The demo sheets are shared with the original service account. To run the demo with your own Google credentials, copy them (**File → Make a copy**), share the copies with your service account, and add them in the UI. You can also update the IDs in `database/seeders/SheetConfigSeeder.php`.
-
----
+They're shared with my service account. To try the demo with your own credentials, make a copy of each sheet (File > Make a copy), share the copies with your service account, and add them in the UI, or put their IDs in `database/seeders/SheetConfigSeeder.php`.
 
 ## Project structure
 
 ```
-app/
-  Console/Commands/SheetsSync.php      sheets:sync – run the import
-  Console/Commands/SheetsTest.php      sheets:test – check access to one sheet
-  Enums/                               DataType, SyncMode, SyncStatus
-  Models/                              Spreadsheet, SheetTab, TableMapping, ColumnMapping, SyncRun
-  Services/Google/GoogleSheetsClient   thin wrapper around the Sheets API
-  Services/Sync/SchemaSynchronizer     create table / add columns / unique index
-  Services/Sync/SpreadsheetImporter    read → map by header → cast → write → log
-database/migrations/                   config tables
-database/seeders/SheetConfigSeeder     demo spreadsheets and mappings
-resources/views/pages/                 Livewire pages: dashboard, spreadsheets, mappings, sync runs
-routes/console.php                     daily schedule
-setup.sh                               one-shot Ubuntu server setup
+app/Console/Commands/SheetsSync.php           sheets:sync command
+app/Console/Commands/SheetsTest.php           sheets:test command
+app/Jobs/SyncSpreadsheet.php                  queued sync of one spreadsheet
+app/Enums/                                    DataType, SyncMode, SyncStatus
+app/Models/                                   Spreadsheet, SheetTab, TableMapping, ColumnMapping, SyncRun
+app/Services/Google/GoogleSheetsClient.php    wrapper around the Sheets API
+app/Services/Sync/SchemaSynchronizer.php      creates tables, adds columns, keeps the unique index
+app/Services/Sync/SpreadsheetImporter.php     reads, maps, casts and writes the rows
+database/seeders/SheetConfigSeeder.php        demo spreadsheets and mappings
+resources/views/pages/                        the admin pages (Livewire)
+routes/console.php                            daily schedule
+setup.sh                                      Ubuntu server setup
 ```

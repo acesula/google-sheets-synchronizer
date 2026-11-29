@@ -112,12 +112,33 @@ ln -sf /etc/nginx/sites-available/google-sheets-synchronizer /etc/nginx/sites-en
 rm -f /etc/nginx/sites-enabled/default
 nginx -t && systemctl reload nginx
 
+step "Starting the queue worker (runs the sync jobs)"
+cat > /etc/systemd/system/google-sheets-synchronizer-queue.service <<UNIT
+[Unit]
+Description=Google Sheets Synchronizer queue worker
+After=network.target mysql.service
+
+[Service]
+User=www-data
+Group=www-data
+WorkingDirectory=$APP_DIR
+ExecStart=/usr/bin/php $APP_DIR/artisan queue:work --tries=1 --max-time=3600
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable google-sheets-synchronizer-queue
+systemctl restart google-sheets-synchronizer-queue
+
 step "Scheduling the daily sync"
 echo "* * * * * www-data cd $APP_DIR && php artisan schedule:run >> /dev/null 2>&1" \
     > /etc/cron.d/google-sheets-synchronizer
 
 step "Done"
 echo "App:    $(grep '^APP_URL=' .env | cut -d= -f2-)"
-echo "Login:  admin@example.com / password  (change it under Settings → Security)"
+echo "Login:  admin@example.com / password  (change it under Settings > Security)"
 [[ -f storage/app/google/service-account.json ]] \
     || echo "WARNING: no Google key yet. Copy it to $APP_DIR/storage/app/google/service-account.json"
