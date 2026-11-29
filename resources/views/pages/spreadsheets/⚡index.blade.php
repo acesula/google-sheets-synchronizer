@@ -1,9 +1,9 @@
 <?php
 
-use App\Enums\SyncStatus;
+use App\Jobs\SyncSpreadsheet;
 use App\Models\Spreadsheet;
+use App\Models\SyncRun;
 use App\Services\Google\GoogleSheetsClient;
-use App\Services\Sync\SpreadsheetImporter;
 use Flux\Flux;
 use Google\Service\Exception as GoogleException;
 use Illuminate\Database\Eloquent\Collection;
@@ -16,12 +16,21 @@ new #[Title('Spreadsheets')] class extends Component {
     public string $url = '';
 
     /**
-     * All spreadsheets with their tab count and latest sync run.
+     * All spreadsheets.
      */
     #[Computed]
     public function spreadsheets(): Collection
     {
         return Spreadsheet::withCount('tabs')->with('latestSyncRun')->orderBy('name')->get();
+    }
+
+    /**
+     * Check if any sync is queued or running.
+     */
+    #[Computed]
+    public function syncing(): bool
+    {
+        return SyncRun::pending()->exists();
     }
 
     /**
@@ -34,7 +43,7 @@ new #[Title('Spreadsheets')] class extends Component {
     }
 
     /**
-     * Add a spreadsheet after checking that the service account can open it.
+     * Add a spreadsheet.
      */
     public function create(GoogleSheetsClient $sheets): void
     {
@@ -70,15 +79,15 @@ new #[Title('Spreadsheets')] class extends Component {
     }
 
     /**
-     * Import one spreadsheet right now.
+     * Queue a sync of one spreadsheet in the background.
      */
-    public function sync(int $id, SpreadsheetImporter $importer): void
+    public function sync(int $id): void
     {
-        $run = $importer->import(Spreadsheet::findOrFail($id));
+        SyncSpreadsheet::start(Spreadsheet::findOrFail($id))
+            ? Flux::toast(text: __('Sync started. The status updates when it is done.'))
+            : Flux::toast(variant: 'warning', text: __('A sync of this spreadsheet is already queued or running.'));
 
-        $run->status === SyncStatus::SUCCESS
-            ? Flux::toast(variant: 'success', text: __('Synced, :rows rows written.', ['rows' => $run->rows_written]))
-            : Flux::toast(variant: 'danger', text: $run->error);
+        unset($this->spreadsheets, $this->syncing);
     }
 
     /**
@@ -91,7 +100,7 @@ new #[Title('Spreadsheets')] class extends Component {
     }
 
     /**
-     * Delete a spreadsheet with its tabs, mappings and run history (imported data stays).
+     * Delete a spreadsheet.
      */
     public function delete(int $id): void
     {
@@ -101,7 +110,7 @@ new #[Title('Spreadsheets')] class extends Component {
     }
 }; ?>
 
-<section class="w-full">
+<section class="w-full" @if ($this->syncing) wire:poll.3s @endif>
     <x-page-heading :heading="__('Spreadsheets')" :subheading="__('Google Sheets that are imported every day')">
         <x-slot:actions>
             <flux:modal.trigger name="add-spreadsheet">
@@ -137,7 +146,7 @@ new #[Title('Spreadsheets')] class extends Component {
                     <flux:table.cell>
                         @if ($run = $spreadsheet->latestSyncRun)
                             <div class="flex items-center gap-2">
-                                <x-sync-status :status="$run->status" />
+                                <x-sync-status :status="$run->status" :warnings="count($run->warnings ?? [])" />
                                 <span>{{ $run->started_at->diffForHumans() }}</span>
                             </div>
                         @else
@@ -147,7 +156,11 @@ new #[Title('Spreadsheets')] class extends Component {
 
                     <flux:table.cell align="end">
                         <div class="flex justify-end gap-2">
-                            <flux:button size="sm" icon="arrow-path" wire:click="sync({{ $spreadsheet->id }})">{{ __('Sync now') }}</flux:button>
+                            @if ($spreadsheet->latestSyncRun?->isPending())
+                                <flux:button size="sm" icon="arrow-path" disabled>{{ __('Syncing...') }}</flux:button>
+                            @else
+                                <flux:button size="sm" icon="arrow-path" wire:click="sync({{ $spreadsheet->id }})">{{ __('Sync now') }}</flux:button>
+                            @endif
                             <flux:button size="sm" variant="ghost" wire:click="toggle({{ $spreadsheet->id }})">
                                 {{ $spreadsheet->is_active ? __('Pause') : __('Activate') }}
                             </flux:button>

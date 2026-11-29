@@ -1,13 +1,12 @@
 <?php
 
 use App\Enums\SyncMode;
-use App\Enums\SyncStatus;
+use App\Jobs\SyncSpreadsheet;
 use App\Models\SheetTab;
 use App\Models\Spreadsheet;
 use App\Models\TableMapping;
 use App\Services\Google\GoogleSheetsClient;
 use App\Services\Sync\SchemaSynchronizer;
-use App\Services\Sync\SpreadsheetImporter;
 use Flux\Flux;
 use Google\Service\Exception as GoogleException;
 use Illuminate\Database\Eloquent\Collection;
@@ -22,7 +21,7 @@ new #[Title('Spreadsheet')] class extends Component {
     public string $name = '';
     public bool $isActive = true;
 
-    /** @var list<string> tab names found in the Google spreadsheet */
+    /** @var list<string> */
     public array $googleTabs = [];
 
     public string $tabName = '';
@@ -30,10 +29,10 @@ new #[Title('Spreadsheet')] class extends Component {
 
     public ?int $mappingTabId = null;
     public string $targetTable = '';
-    public string $syncMode = 'upsert';
+    public string $syncMode = SyncMode::UPSERT->value;
 
     /**
-     * Fill the form and read the tab names from Google (empty if the sheet can't be opened).
+     * Fill the form and load the tab names from Google.
      */
     public function mount(Spreadsheet $spreadsheet, GoogleSheetsClient $sheets): void
     {
@@ -74,7 +73,16 @@ new #[Title('Spreadsheet')] class extends Component {
     #[Computed]
     public function runs(): Collection
     {
-        return $this->spreadsheet->syncRuns()->latest('started_at')->limit(5)->get();
+        return $this->spreadsheet->syncRuns()->latest('started_at')->latest('id')->limit(5)->get();
+    }
+
+    /**
+     * Check if a sync of this spreadsheet is queued or running.
+     */
+    #[Computed]
+    public function syncing(): bool
+    {
+        return (bool) $this->runs->first()?->isPending();
     }
 
     /**
@@ -93,17 +101,15 @@ new #[Title('Spreadsheet')] class extends Component {
     }
 
     /**
-     * Import this spreadsheet right now.
+     * Queue a sync of this spreadsheet in the background.
      */
-    public function sync(SpreadsheetImporter $importer): void
+    public function sync(): void
     {
-        $run = $importer->import($this->spreadsheet);
+        SyncSpreadsheet::start($this->spreadsheet)
+            ? Flux::toast(text: __('Sync started. Recent syncs update when it is done.'))
+            : Flux::toast(variant: 'warning', text: __('A sync of this spreadsheet is already queued or running.'));
 
-        unset($this->runs);
-
-        $run->status === SyncStatus::SUCCESS
-            ? Flux::toast(variant: 'success', text: __('Synced, :rows rows written.', ['rows' => $run->rows_written]))
-            : Flux::toast(variant: 'danger', text: $run->error);
+        unset($this->runs, $this->syncing);
     }
 
     /**
@@ -161,7 +167,7 @@ new #[Title('Spreadsheet')] class extends Component {
     }
 
     /**
-     * Create a table mapping (inactive until its columns are set up) and open its editor.
+     * Create a table mapping and open its editor.
      */
     public function addMapping(): void
     {
@@ -184,7 +190,7 @@ new #[Title('Spreadsheet')] class extends Component {
     }
 
     /**
-     * Delete a table mapping (the DB table and its data stay).
+     * Delete a table mapping.
      */
     public function deleteMapping(int $id): void
     {
@@ -196,7 +202,7 @@ new #[Title('Spreadsheet')] class extends Component {
     }
 }; ?>
 
-<section class="w-full">
+<section class="w-full" @if ($this->syncing) wire:poll.3s @endif>
     <x-page-heading :heading="$spreadsheet->name" :subheading="__('Tabs and the tables they are imported into')">
         <x-slot:actions>
             <flux:button :href="route('spreadsheets.index')" variant="ghost" icon="arrow-left" wire:navigate>{{ __('Back') }}</flux:button>
@@ -206,7 +212,11 @@ new #[Title('Spreadsheet')] class extends Component {
                 variant="ghost"
                 icon="arrow-top-right-on-square"
             >{{ __('Open sheet') }}</flux:button>
-            <flux:button variant="primary" icon="arrow-path" wire:click="sync">{{ __('Sync now') }}</flux:button>
+            @if ($this->syncing)
+                <flux:button variant="primary" icon="arrow-path" disabled>{{ __('Syncing...') }}</flux:button>
+            @else
+                <flux:button variant="primary" icon="arrow-path" wire:click="sync">{{ __('Sync now') }}</flux:button>
+            @endif
         </x-slot:actions>
     </x-page-heading>
 
@@ -263,7 +273,7 @@ new #[Title('Spreadsheet')] class extends Component {
                                         <flux:link :href="route('mappings.edit', $mapping)" wire:navigate>{{ $mapping->tableName() }}</flux:link>
                                     </flux:table.cell>
                                     <flux:table.cell>{{ $mapping->sync_mode->value }}</flux:table.cell>
-                                    <flux:table.cell>{{ implode(', ', $mapping->unique_keys ?? []) ?: '—' }}</flux:table.cell>
+                                    <flux:table.cell>{{ implode(', ', $mapping->unique_keys ?? []) ?: '-' }}</flux:table.cell>
                                     <flux:table.cell>{{ $mapping->column_mappings_count }}</flux:table.cell>
                                     <flux:table.cell>
                                         <flux:badge size="sm" :color="$mapping->is_active ? 'green' : 'zinc'">{{ $mapping->is_active ? __('Active') : __('Inactive') }}</flux:badge>
@@ -316,13 +326,17 @@ new #[Title('Spreadsheet')] class extends Component {
                 @forelse ($this->runs as $run)
                     <div wire:key="run-{{ $run->id }}" class="space-y-1">
                         <div class="flex items-center gap-2">
-                            <x-sync-status :status="$run->status" />
+                            <x-sync-status :status="$run->status" :warnings="count($run->warnings ?? [])" />
                             <flux:text size="sm">{{ $run->started_at->diffForHumans() }} · {{ __(':rows rows', ['rows' => $run->rows_written]) }}</flux:text>
                         </div>
 
                         @if ($run->error)
                             <flux:text size="sm" class="text-red-600 dark:text-red-400">{{ $run->error }}</flux:text>
                         @endif
+
+                        @foreach ($run->warnings ?? [] as $warning)
+                            <flux:text size="sm" class="text-amber-600 dark:text-amber-400">{{ $warning }}</flux:text>
+                        @endforeach
                     </div>
                 @empty
                     <flux:text>{{ __('Not synced yet.') }}</flux:text>
@@ -370,9 +384,9 @@ new #[Title('Spreadsheet')] class extends Component {
             <flux:input wire:model="targetTable" :label="__('Target table')" placeholder="sales" required />
 
             <flux:select wire:model="syncMode" :label="__('Sync mode')">
-                <flux:select.option value="upsert">{{ __('Upsert – update existing rows by unique keys, insert new ones') }}</flux:select.option>
-                <flux:select.option value="replace">{{ __('Replace – delete this sheet\'s rows, insert fresh ones') }}</flux:select.option>
-                <flux:select.option value="append">{{ __('Append – always insert') }}</flux:select.option>
+                @foreach (\App\Enums\SyncMode::cases() as $mode)
+                    <flux:select.option :value="$mode->value">{{ $mode->label() }}: {{ $mode->description() }}</flux:select.option>
+                @endforeach
             </flux:select>
 
             <div class="flex justify-end space-x-2 rtl:space-x-reverse">

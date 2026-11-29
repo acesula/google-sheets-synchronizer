@@ -18,20 +18,20 @@ new #[Title('Table mapping')] class extends Component {
     public TableMapping $mapping;
 
     public string $targetTable = '';
-    public string $syncMode = 'upsert';
+    public string $syncMode = SyncMode::UPSERT->value;
     public array $uniqueKeys = [];
     public bool $isActive = false;
 
-    /** @var list<string> column names in the sheet's header row */
+    /** @var list<string> */
     public array $sheetHeaders = [];
 
     public string $sourceColumn = '';
     public string $targetColumn = '';
-    public string $dataType = 'string';
+    public string $dataType = DataType::STRING->value;
     public bool $isNullable = true;
 
     /**
-     * Fill the form and read the header row from Google (empty if the sheet can't be opened).
+     * Fill the form and load the sheet headers.
      */
     public function mount(TableMapping $mapping, GoogleSheetsClient $sheets): void
     {
@@ -61,7 +61,7 @@ new #[Title('Table mapping')] class extends Component {
     }
 
     /**
-     * Columns that can be part of the unique key (text columns can't be indexed).
+     * Columns that can be used as unique keys.
      *
      * @return list<string>
      */
@@ -83,7 +83,7 @@ new #[Title('Table mapping')] class extends Component {
     }
 
     /**
-     * Suggest a DB column name when a sheet column is picked ("Product Name" -> "product_name").
+     * Suggest a DB column name for the picked sheet column.
      */
     public function updatedSourceColumn(string $value): void
     {
@@ -91,7 +91,7 @@ new #[Title('Table mapping')] class extends Component {
     }
 
     /**
-     * Save the mapping settings; a mapping can only be activated once it is complete.
+     * Save the mapping settings.
      */
     public function save(): void
     {
@@ -131,7 +131,7 @@ new #[Title('Table mapping')] class extends Component {
     }
 
     /**
-     * Add a column mapping; the DB column is created on the next sync.
+     * Add a column mapping.
      */
     public function addColumn(): void
     {
@@ -165,7 +165,7 @@ new #[Title('Table mapping')] class extends Component {
     }
 
     /**
-     * Remove a column mapping (the DB column and its data stay). Key columns can't be removed.
+     * Remove a column mapping.
      */
     public function deleteColumn(int $id): void
     {
@@ -183,7 +183,7 @@ new #[Title('Table mapping')] class extends Component {
     }
 
     /**
-     * Keys used by other upsert mappings into the same table, if they differ from ours.
+     * Get the keys of other mappings into the same table, if different.
      *
      * @return list<string>|null
      */
@@ -211,7 +211,7 @@ new #[Title('Table mapping')] class extends Component {
 <section class="w-full">
     <x-page-heading
         :heading="$mapping->tableName()"
-        :subheading="__(':spreadsheet → tab \':tab\'', ['spreadsheet' => $mapping->sheetTab->spreadsheet->name, 'tab' => $mapping->sheetTab->tab_name])"
+        :subheading="__(':spreadsheet, tab \':tab\'', ['spreadsheet' => $mapping->sheetTab->spreadsheet->name, 'tab' => $mapping->sheetTab->tab_name])"
     >
         <x-slot:actions>
             <flux:button :href="route('spreadsheets.show', $mapping->sheetTab->spreadsheet_id)" variant="ghost" icon="arrow-left" wire:navigate>{{ __('Back') }}</flux:button>
@@ -245,7 +245,7 @@ new #[Title('Table mapping')] class extends Component {
                                     <flux:badge size="sm" color="blue" class="ms-1">{{ __('key') }}</flux:badge>
                                 @endif
                             </flux:table.cell>
-                            <flux:table.cell>{{ $column->data_type->value }}</flux:table.cell>
+                            <flux:table.cell>{{ $column->data_type->label() }}</flux:table.cell>
                             <flux:table.cell>{{ $column->is_nullable ? __('Yes') : __('No') }}</flux:table.cell>
                             <flux:table.cell align="end">
                                 <flux:button
@@ -283,7 +283,7 @@ new #[Title('Table mapping')] class extends Component {
 
                     <flux:select wire:model="dataType" :label="__('Type')">
                         @foreach (\App\Enums\DataType::cases() as $type)
-                            <flux:select.option :value="$type->value">{{ $type->value }}</flux:select.option>
+                            <flux:select.option :value="$type->value">{{ $type->label() }} ({{ $type->description() }})</flux:select.option>
                         @endforeach
                     </flux:select>
 
@@ -319,12 +319,12 @@ new #[Title('Table mapping')] class extends Component {
             />
 
             <flux:select wire:model.live="syncMode" :label="__('Sync mode')">
-                <flux:select.option value="upsert">{{ __('Upsert') }}</flux:select.option>
-                <flux:select.option value="replace">{{ __('Replace') }}</flux:select.option>
-                <flux:select.option value="append">{{ __('Append') }}</flux:select.option>
+                @foreach (\App\Enums\SyncMode::cases() as $mode)
+                    <flux:select.option :value="$mode->value">{{ $mode->label() }}</flux:select.option>
+                @endforeach
             </flux:select>
 
-            @if ($syncMode === 'upsert')
+            @if ($syncMode === \App\Enums\SyncMode::UPSERT->value)
                 <flux:checkbox.group wire:model="uniqueKeys" :label="__('Unique keys')" :description="__('Columns that identify a row, e.g. date + product. Existing rows with the same keys are updated.')">
                     @forelse ($this->keyCandidates as $candidate)
                         <flux:checkbox :value="$candidate" :label="$candidate" />
@@ -333,9 +333,7 @@ new #[Title('Table mapping')] class extends Component {
                     @endforelse
                 </flux:checkbox.group>
             @else
-                <flux:text size="sm">
-                    {{ $syncMode === 'replace' ? __('Every sync deletes this sheet\'s rows from the table and inserts them again.') : __('Every sync inserts all rows again, duplicates included.') }}
-                </flux:text>
+                <flux:text size="sm">{{ \App\Enums\SyncMode::from($syncMode)->description() }}</flux:text>
             @endif
 
             <flux:switch wire:model="isActive" :label="__('Active')" align="left" />

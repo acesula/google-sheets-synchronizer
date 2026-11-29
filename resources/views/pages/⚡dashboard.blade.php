@@ -1,10 +1,10 @@
 <?php
 
 use App\Enums\SyncStatus;
+use App\Jobs\SyncSpreadsheet;
 use App\Models\Spreadsheet;
 use App\Models\SyncRun;
 use App\Models\TableMapping;
-use App\Services\Sync\SpreadsheetImporter;
 use Flux\Flux;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
@@ -30,7 +30,7 @@ new #[Title('Dashboard')] class extends Component {
     }
 
     /**
-     * Imported tables with their row count (only tables that exist already).
+     * Imported tables with their row count.
      *
      * @return array<string, int>
      */
@@ -57,28 +57,37 @@ new #[Title('Dashboard')] class extends Component {
     }
 
     /**
-     * Sync all active spreadsheets now, like the daily schedule does.
+     * Check if any sync is queued or running.
      */
-    public function syncAll(SpreadsheetImporter $importer): void
+    #[Computed]
+    public function syncing(): bool
     {
-        $failed = 0;
+        return SyncRun::pending()->exists();
+    }
 
-        foreach (Spreadsheet::where('is_active', true)->get() as $spreadsheet) {
-            $failed += $importer->import($spreadsheet)->status === SyncStatus::FAILED ? 1 : 0;
-        }
+    /**
+     * Queue a sync of every active spreadsheet.
+     */
+    public function syncAll(): void
+    {
+        $queued = Spreadsheet::where('is_active', true)->get()
+            ->filter(fn($spreadsheet) => SyncSpreadsheet::start($spreadsheet) !== null)
+            ->count();
 
-        unset($this->stats, $this->tables, $this->runs);
+        unset($this->runs, $this->syncing);
 
-        $failed === 0
-            ? Flux::toast(variant: 'success', text: __('All spreadsheets synced.'))
-            : Flux::toast(variant: 'danger', text: __(':count spreadsheet(s) failed, see the sync runs.', ['count' => $failed]));
+        Flux::toast(text: trans_choice('Started :count sync in the background.|Started :count syncs in the background.', $queued));
     }
 }; ?>
 
-<section class="w-full">
+<section class="w-full" @if ($this->syncing) wire:poll.3s @endif>
     <x-page-heading :heading="__('Dashboard')" :subheading="__('Google Sheets are imported every day at :time', ['time' => config('services.google.sync_time')])">
         <x-slot:actions>
-            <flux:button variant="primary" icon="arrow-path" wire:click="syncAll">{{ __('Sync all now') }}</flux:button>
+            @if ($this->syncing)
+                <flux:button variant="primary" icon="arrow-path" disabled>{{ __('Syncing...') }}</flux:button>
+            @else
+                <flux:button variant="primary" icon="arrow-path" wire:click="syncAll">{{ __('Sync all now') }}</flux:button>
+            @endif
         </x-slot:actions>
     </x-page-heading>
 
@@ -119,7 +128,7 @@ new #[Title('Dashboard')] class extends Component {
                         @forelse ($this->runs as $run)
                             <flux:table.row :key="$run->id">
                                 <flux:table.cell variant="strong">{{ $run->spreadsheet->name }}</flux:table.cell>
-                                <flux:table.cell><x-sync-status :status="$run->status" /></flux:table.cell>
+                                <flux:table.cell><x-sync-status :status="$run->status" :warnings="count($run->warnings ?? [])" /></flux:table.cell>
                                 <flux:table.cell>{{ $run->started_at->diffForHumans() }}</flux:table.cell>
                                 <flux:table.cell align="end">{{ $run->rows_written }}</flux:table.cell>
                             </flux:table.row>
