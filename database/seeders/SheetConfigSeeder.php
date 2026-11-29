@@ -8,29 +8,26 @@ use App\Models\SheetTab;
 use App\Models\Spreadsheet;
 use Illuminate\Database\Seeder;
 
-/**
- * Demo config for the 3 "Sales – Store X" sheets.
- *
- * - All stores: tab "Sales" -> table "sales" (columns in different positions per sheet).
- * - Store B also maps "category"  -> the column is added to the table automatically.
- * - Store C's "discount" is NOT mapped -> extra sheet columns are ignored
- *   (add the mapping in the UI to demo the automatic ALTER TABLE).
- * - Store A's tab also feeds "products" -> one tab, multiple tables.
- */
 class SheetConfigSeeder extends Seeder
 {
+
+    /**
+     * Run the database seeds.
+     *
+     * @return void
+     */
     public function run(): void
     {
         $salesColumns = [
-            'date' => DataType::Date,
-            'product_name' => DataType::String,
-            'price' => DataType::Decimal,
-            'amount' => DataType::Integer,
+            'date' => DataType::DATE,
+            'product_name' => DataType::STRING,
+            'price' => DataType::DECIMAL,
+            'amount' => DataType::INTEGER,
         ];
 
         $stores = [
             'Sales – Store A' => ['1GoQGIe6EXlmZtrJBeLCcBfeyETVmbyd73HR50RjMt6M', $salesColumns],
-            'Sales – Store B' => ['1YqlHApnQiGgK_GDNsEFlvSOsI6sl4Q1AYTzaErJX_vU', $salesColumns + ['category' => DataType::String]],
+            'Sales – Store B' => ['1YqlHApnQiGgK_GDNsEFlvSOsI6sl4Q1AYTzaErJX_vU', $salesColumns + ['category' => DataType::STRING]],
             'Sales – Store C' => ['1IwWxwfId4GYn7_6D-6iFNy5yzxtnKysl0xabf24hKXU', $salesColumns],
         ];
 
@@ -46,22 +43,27 @@ class SheetConfigSeeder extends Seeder
 
             if ($name === 'Sales – Store A') {
                 $this->mapping($tab, 'products', ['product_name'], [
-                    'product_name' => DataType::String,
-                    'price' => DataType::Decimal,
+                    'product_name' => DataType::STRING,
+                    'price' => DataType::DECIMAL,
                 ]);
             }
         }
     }
 
     /**
-     * @param  list<string>  $uniqueKeys
-     * @param  array<string, DataType>  $columns  sheet header => type (same name used for the DB column)
+     * Map a sheet tab to a target table with unique keys and column mappings.
+     *
+     * @param SheetTab $tab
+     * @param string $table
+     * @param array $uniqueKeys
+     * @param array $columns
+     * @return void
      */
     private function mapping(SheetTab $tab, string $table, array $uniqueKeys, array $columns): void
     {
         $mapping = $tab->tableMappings()->updateOrCreate(
             ['target_table' => $table],
-            ['unique_keys' => $uniqueKeys, 'sync_mode' => SyncMode::Upsert],
+            ['unique_keys' => $uniqueKeys, 'sync_mode' => SyncMode::UPSERT],
         );
 
         foreach ($columns as $column => $type) {

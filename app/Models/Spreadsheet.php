@@ -4,6 +4,7 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class Spreadsheet extends Model
 {
@@ -30,5 +31,10 @@ class Spreadsheet extends Model
     public function syncRuns(): HasMany
     {
         return $this->hasMany(SyncRun::class);
+    }
+
+    public function latestSyncRun(): HasOne
+    {
+        return $this->hasOne(SyncRun::class)->latestOfMany();
     }
 }

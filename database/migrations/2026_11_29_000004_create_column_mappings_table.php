@@ -8,8 +8,7 @@ use Illuminate\Support\Facades\Schema;
 return new class extends Migration
 {
     /**
-     * Sheet header -> DB column, matched by header text (not position),
-     * so column order in the sheet doesn't matter.
+     * Run the migrations.
      */
     public function up(): void
     {
@@ -18,7 +17,7 @@ return new class extends Migration
             $table->foreignId('table_mapping_id')->constrained()->cascadeOnDelete();
             $table->string('source_column');
             $table->string('target_column', 64);
-            $table->string('data_type', 16)->default(DataType::String->value);
+            $table->string('data_type', 16)->default(DataType::STRING->value);
             $table->boolean('is_nullable')->default(true);
             $table->timestamps();
 
@@ -26,6 +25,9 @@ return new class extends Migration
         });
     }
 
+    /**
+     * Reverse the migrations.
+     */
     public function down(): void
     {
         Schema::dropIfExists('column_mappings');
