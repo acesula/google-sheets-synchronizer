@@ -1,0 +1,28 @@
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration
+{
+    /**
+     * Google spreadsheets (files) that the importer reads.
+     */
+    public function up(): void
+    {
+        Schema::create('spreadsheets', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->string('google_spreadsheet_id')->unique();
+            $table->boolean('is_active')->default(true);
+            $table->timestamp('last_synced_at')->nullable();
+            $table->timestamps();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('spreadsheets');
+    }
+};
