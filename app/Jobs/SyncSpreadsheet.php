@@ -28,11 +28,10 @@ class SyncSpreadsheet implements ShouldQueue
     }
 
     /**
-     * Queue a sync of a spreadsheet, unless one is already queued or running.
-     * The run is created right away (status "queued"), so the UI can show it before a worker picks it up.
+     * Create a queued run and dispatch the job, unless a sync is already pending.
      *
      * @param Spreadsheet $spreadsheet
-     * @return SyncRun|null null if a sync of this spreadsheet is already pending
+     * @return SyncRun|null
      */
     public static function start(Spreadsheet $spreadsheet): ?SyncRun
     {
@@ -62,7 +61,7 @@ class SyncSpreadsheet implements ShouldQueue
     }
 
     /**
-     * The job itself died (e.g. timeout or worker killed): mark the run as failed so it doesn't stay "running".
+     * Mark the run as failed when the job fails.
      *
      * @param Throwable|null $e
      * @return void

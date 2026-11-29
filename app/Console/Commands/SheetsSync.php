@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Enums\SyncStatus;
+use App\Jobs\SyncSpreadsheet;
 use App\Models\Spreadsheet;
 use App\Services\Google\GoogleSheetsClient;
 use App\Services\Sync\SpreadsheetImporter;
@@ -11,7 +12,9 @@ use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Command;
 use Illuminate\Database\Eloquent\Collection;
 
-#[Signature('sheets:sync {spreadsheet? : Sync only this spreadsheet (DB id, Google ID or URL)}')]
+#[Signature('sheets:sync
+    {spreadsheet? : Sync only this spreadsheet (DB id, Google ID or URL)}
+    {--queue : Queue one background job per spreadsheet instead of syncing here}')]
 #[Description('Import all active Google Sheets into the database according to their mappings.')]
 class SheetsSync extends Command
 {
@@ -31,7 +34,12 @@ class SheetsSync extends Command
             return $this->argument('spreadsheet') ? self::FAILURE : self::SUCCESS;
         }
 
+        if ($this->option('queue')) {
+            return $this->queue($spreadsheets);
+        }
+
         $results = [];
+        $warnings = [];
         $failed = false;
 
         foreach ($spreadsheets as $spreadsheet) {
@@ -39,6 +47,10 @@ class SheetsSync extends Command
 
             $run = $importer->import($spreadsheet);
             $failed = $failed || $run->status === SyncStatus::FAILED;
+
+            foreach ($run->warnings ?? [] as $warning) {
+                $warnings[] = "{$spreadsheet->name}: {$warning}";
+            }
 
             $results[] = [
                 $spreadsheet->name,
@@ -52,11 +64,32 @@ class SheetsSync extends Command
 
         $this->table(['Spreadsheet', 'Status', 'Rows read', 'Rows written', 'Columns added', 'Error'], $results);
 
+        foreach ($warnings as $warning) {
+            $this->warn($warning);
+        }
+
         return $failed ? self::FAILURE : self::SUCCESS;
     }
 
     /**
-     * The spreadsheets to sync: the one given as argument (even if inactive), or all active ones.
+     * Queue a sync job for each spreadsheet.
+     *
+     * @param Collection<int, Spreadsheet> $spreadsheets
+     * @return int
+     */
+    private function queue(Collection $spreadsheets): int
+    {
+        foreach ($spreadsheets as $spreadsheet) {
+            SyncSpreadsheet::start($spreadsheet)
+                ? $this->line("Queued {$spreadsheet->name}.")
+                : $this->warn("Skipped {$spreadsheet->name}: a sync is already queued or running.");
+        }
+
+        return self::SUCCESS;
+    }
+
+    /**
+     * Get the spreadsheets to sync.
      *
      * @return Collection<int, Spreadsheet>
      */
